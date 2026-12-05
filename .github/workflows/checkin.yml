@@ -1,0 +1,67 @@
+name: Auto Check-In
+
+on:
+  # 每天北京时间 08:07 (UTC 00:07)
+  schedule:
+    - cron: '7 0 * * *'
+  # 允许手动触发测试
+  workflow_dispatch:
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Create config from secrets
+        env:
+          STUDENT_NO: ${{ secrets.STUDENT_NO }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+        run: |
+          # 新仓库需要重新配置凭据，缺少时直接报告对应的 Secret 名称。
+          : "${STUDENT_NO:?缺少仓库 Secret STUDENT_NO}"
+          : "${PASSWORD:?缺少仓库 Secret PASSWORD}"
+          jq -n '{student_no: env.STUDENT_NO, password: env.PASSWORD}' > config.json
+
+      - name: Run check-in
+        id: checkin
+        run: node checkin.js
+
+      - name: Send Feishu notification
+        if: always()
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          STATUS: ${{ job.status }}
+          CHECKIN_OUTCOME: ${{ steps.checkin.outcome }}
+        run: |
+          if [ -z "$FEISHU_WEBHOOK_URL" ]; then
+            echo "::warning::未配置 FEISHU_WEBHOOK_URL，无法发送飞书通知"
+            exit 0
+          fi
+
+          time=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')
+          message="[Auto Check-In] $STATUS at $time"
+          if [ "$STATUS" = failure ]; then
+            if [ -s "$RUNNER_TEMP/checkin-failure.txt" ]; then
+              reason=$(cat "$RUNNER_TEMP/checkin-failure.txt")
+            elif [ "$CHECKIN_OUTCOME" = failure ]; then
+              reason="打卡进程异常退出，详见运行日志"
+            else
+              reason="准备步骤失败，打卡脚本未执行"
+            fi
+            message=$(printf '%s\n失败原因：%s\n%s' "$message" "$reason" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          fi
+
+          payload=$(jq -n --arg text "$message" '{msg_type: "text", content: {text: $text}}')
+          response=$(curl --fail --silent --show-error --json "$payload" "$FEISHU_WEBHOOK_URL")
+          if ! jq -e -s 'length == 1 and ((.[0].code // .[0].StatusCode) == 0)' \
+            <<< "$response" > /dev/null; then
+            echo "::error::飞书未确认接收通知，请检查机器人配置"
+            exit 1
+          fi
